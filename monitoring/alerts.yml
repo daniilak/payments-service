@@ -1,0 +1,36 @@
+groups:
+  - name: payments
+    rules:
+      - alert: PaymentsScrapeFailed
+        expr: up{job=~"payments-(worker|api)"} == 0 or payments_collection_up == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Нет данных о состоянии {{ $labels.instance }}"
+      - alert: PaymentsNoWorkerReady
+        expr: absent(payments_worker_ready) or max(payments_worker_ready) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Нет готовых обработчиков платежей"
+      - alert: PaymentsOutboxStalled
+        expr: max(payments_outbox_age_seconds) > 60
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "События Outbox ожидают публикации больше минуты"
+      - alert: PaymentsPublicationErrors
+        expr: sum(increase(payments_relay_publish_errors_total[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Есть ошибки публикации в RabbitMQ"
+      - alert: PaymentsOutboxQuarantine
+        expr: max(payments_outbox_failed) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Проверьте изолированные события в Outbox"
+      - alert: PaymentsDeadLetters
+        expr: max(payments_dlq_depth) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "В DLQ остались необработанные сообщения"

@@ -6,7 +6,14 @@ from secrets import token_hex
 
 
 def create_env(root: Path) -> None:
-    keys = ("API_KEY", "WEBHOOK_SECRET", "POSTGRES_PASSWORD", "RABBITMQ_PASSWORD")
+    keys = (
+        "API_KEY",
+        "WEBHOOK_SECRET",
+        "POSTGRES_PASSWORD",
+        "RABBITMQ_PASSWORD",
+        "METRICS_KEY",
+        "GRAFANA_ADMIN_PASSWORD",
+    )
     values = {key: token_hex(32) for key in keys}
     lines = (root / ".env.example").read_text(encoding="utf-8").splitlines()
     defaults = dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))

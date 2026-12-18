@@ -14,7 +14,18 @@ def test_new_env_is_runnable_and_cannot_replace_existing_secrets(tmp_path):
     path = tmp_path / ".env"
     generated = dotenv_values(path)
     config = Settings(_env_file=path)
-    assert len({generated[k] for k in ("API_KEY", "WEBHOOK_SECRET", "POSTGRES_PASSWORD", "RABBITMQ_PASSWORD")}) == 4
+    secrets = {
+        generated[k]
+        for k in (
+            "API_KEY",
+            "WEBHOOK_SECRET",
+            "POSTGRES_PASSWORD",
+            "RABBITMQ_PASSWORD",
+            "METRICS_KEY",
+            "GRAFANA_ADMIN_PASSWORD",
+        )
+    }
+    assert len(secrets) == 6 and all(secrets)
     assert config.database_url.endswith("/payments")
     assert config.rabbitmq_url.endswith(":5672/")
     with pytest.raises(FileExistsError):

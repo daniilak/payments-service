@@ -9,6 +9,8 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      COMPOSE_FILE: docker-compose.yml:compose.monitoring.yml
     steps:
       - uses: actions/checkout@v5
         with:
@@ -27,6 +29,8 @@ jobs:
           python scripts/init_env.py
           docker compose up -d --build --wait --wait-timeout 150 --scale consumer=2
           docker compose exec -T api python -m alembic check
+          docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+          python tests/compose_smoke.py --env-file .env
       - name: Run all tests with PostgreSQL and RabbitMQ
         run: |
           . ./.env
