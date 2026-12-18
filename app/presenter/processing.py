@@ -5,17 +5,17 @@ from datetime import timedelta
 from typing import Protocol
 from uuid import UUID
 
+from app.domain.payment import PaymentStatus
+from app.domain.processing import LockedPayment, WebhookState
 from app.failures import PermanentError, RetryableError
 from app.formatting import format_amount, format_utc
-from app.model.payment import PaymentStatus
-from app.model.processing import LockedPayment, WebhookState
 from app.presenter.payments import PaymentRecord, snapshot
 
 logger = logging.getLogger(__name__)
 
 
 class ProcessingStore(Protocol):
-    def locked(self, payment_id: UUID) -> AbstractAsyncContextManager[LockedPayment]: ...
+    def locked(self, payment_id: UUID, *, check_event: bool = False) -> AbstractAsyncContextManager[LockedPayment]: ...
 
 
 class GatewayEmulator(Protocol):
@@ -44,11 +44,13 @@ class PaymentProcessor:
         self._lease = timedelta(seconds=lease_seconds)
         self._retry_limit = retry_limit
 
-    async def handle(self, payment_id: UUID, attempt: int) -> None:
+    async def handle(self, payment_id: UUID, attempt: int, event_id: UUID | None = None) -> None:
         if not 1 <= attempt <= self._retry_limit:
             raise PermanentError("invalid processing attempt")
-        async with self._store.locked(payment_id) as work:
-            token = work.processing.claim(attempt, work.now, self._lease)
+        async with self._store.locked(payment_id, check_event=event_id is not None) as work:
+            token = work.processing.claim(
+                attempt, work.now, self._lease, event_id=event_id, outbox_event_id=work.outbox_event_id
+            )
             if token is None:
                 return
             if work.payment.status == PaymentStatus.PENDING:

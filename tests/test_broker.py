@@ -1,7 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from faststream.rabbit import TestRabbitBroker
@@ -20,12 +20,16 @@ def event():
 
 @pytest.fixture
 def message():
-    return SimpleNamespace(ack=AsyncMock(), reject=AsyncMock(), headers={}, correlation_id=str(uuid4()))
+    raw = SimpleNamespace(correlation_id=str(uuid4()))
+    return SimpleNamespace(
+        ack=AsyncMock(), reject=AsyncMock(), headers={}, raw_message=raw, correlation_id=raw.correlation_id
+    )
 
 
 async def test_faststream_subscriber_delivers_one_event_and_handles_invalid_json(settings, event):
     broker = create_broker(settings)
     processor = AsyncMock()
+    event_id = uuid4()
     register_consumer(broker, processor, AsyncMock(), settings)
     assert len(broker.subscribers) == 1
     async with TestRabbitBroker(broker):
@@ -35,8 +39,20 @@ async def test_faststream_subscriber_delivers_one_event_and_handles_invalid_json
                 exchange=settings.payments_exchange,
                 routing_key=settings.payments_new_routing_key,
                 content_type="application/json",
+                correlation_id=str(event_id),
             )
-    processor.handle.assert_awaited_once_with(event.payment_id, 1)
+    processor.handle.assert_awaited_once_with(event.payment_id, 1, event_id)
+
+
+@pytest.mark.parametrize("raw", [None, "old-correlation-id"])
+async def test_legacy_retry_does_not_inherit_a_generated_event_id(settings, event, message, raw):
+    message.raw_message.correlation_id = raw
+    processor, publisher = AsyncMock(), AsyncMock()
+    processor.handle.side_effect = RetryableError()
+    await PaymentConsumer(processor, publisher, settings).consume(event.model_dump_json().encode(), message)
+    processor.handle.assert_awaited_once_with(event.payment_id, 1, None)
+    publisher.schedule_retry.assert_awaited_once_with(event, 1, raw or "legacy")
+    message.ack.assert_awaited_once()
 
 
 @pytest.mark.parametrize("attempt", [0, -1, 4, True, 1.5, None, "", b"\xff", "1.0", "oops"])
@@ -74,7 +90,7 @@ async def test_terminal_failure_goes_to_dlx(settings, event, message, error, att
     message.headers[settings.attempt_header] = attempt
     processor.handle.side_effect = error
     await PaymentConsumer(processor, publisher, settings).consume(event.model_dump_json().encode(), message)
-    processor.handle.assert_awaited_once_with(event.payment_id, attempt)
+    processor.handle.assert_awaited_once_with(event.payment_id, attempt, UUID(message.correlation_id))
     publisher.schedule_retry.assert_not_awaited()
     message.reject.assert_awaited_once_with(requeue=False)
     message.ack.assert_not_awaited()
@@ -110,7 +126,7 @@ async def test_redelivery_waits_for_lease_without_spending_attempt(settings, eve
     processor.handle.side_effect = [BusyError(), None]
     settings = settings.model_copy(update={"nack_delay_seconds": 0.001})
     await PaymentConsumer(processor, publisher, settings).consume(event.model_dump_json().encode(), message)
-    assert processor.handle.await_args_list == [call(event.payment_id, 1)] * 2
+    assert processor.handle.await_args_list == [call(event.payment_id, 1, UUID(message.correlation_id))] * 2
     publisher.schedule_retry.assert_not_awaited()
     message.ack.assert_awaited_once()
 

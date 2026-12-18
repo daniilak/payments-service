@@ -1,21 +1,12 @@
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from enum import StrEnum
-from uuid import UUID, uuid4
+from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.failures import BusyError, PermanentError, RetryableError
+from app.domain.processing import Processing as DomainProcessing
+from app.domain.processing import WebhookState as WebhookState
 from app.model.base import Base
-from app.model.payment import Payment
-
-
-class WebhookState(StrEnum):
-    PENDING = "pending"
-    RETRY = "retry"
-    REJECTED = "rejected"
-    DELIVERED = "delivered"
 
 
 class Processing(Base):
@@ -35,6 +26,7 @@ class Processing(Base):
     )
 
     payment_id: Mapped[UUID] = mapped_column(ForeignKey("payments.id"), primary_key=True)
+    current_event_id: Mapped[UUID | None]
     lease_id: Mapped[UUID | None]
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     gateway_outcome: Mapped[str | None] = mapped_column(String(9))
@@ -43,37 +35,25 @@ class Processing(Base):
     webhook_state: Mapped[str] = mapped_column(String(9), server_default="pending")
     webhook_delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    def claim(self, attempt: int, now: datetime, duration: timedelta) -> UUID | None:
-        if self.webhook_state == WebhookState.DELIVERED or attempt < self.webhook_attempt:
-            return None
-        if self.lease_until and self.lease_until > now:
-            raise BusyError("payment already claimed")
-        # A worker may have crashed after recording the failure but before publishing
-        # the retry/DLQ message. Replay its disposition without another HTTP request.
-        if self.webhook_state == WebhookState.REJECTED:
-            raise PermanentError("webhook rejected")
-        if attempt == self.webhook_attempt:
-            raise RetryableError("webhook attempt already failed")
-        self.lease_id = uuid4()
-        self.lease_until = now + duration
-        return self.lease_id
+    def to_domain(self) -> DomainProcessing:
+        return DomainProcessing(
+            payment_id=self.payment_id,
+            current_event_id=self.current_event_id,
+            lease_id=self.lease_id,
+            lease_until=self.lease_until,
+            gateway_outcome=self.gateway_outcome,
+            gateway_ready_at=self.gateway_ready_at,
+            webhook_attempt=self.webhook_attempt,
+            webhook_state=WebhookState(self.webhook_state),
+            webhook_delivered_at=self.webhook_delivered_at,
+        )
 
-    def require_owner(self, token: UUID, now: datetime) -> None:
-        if self.lease_id != token or self.lease_until is None or self.lease_until <= now:
-            raise BusyError("payment lease lost")
-
-    def finish(self, token: UUID, now: datetime, attempt: int, state: WebhookState) -> None:
-        self.require_owner(token, now)
-        self.webhook_attempt = attempt
-        self.webhook_state = state
-        if state == WebhookState.DELIVERED:
-            self.webhook_delivered_at = now
-        self.lease_id = None
-        self.lease_until = None
-
-
-@dataclass(frozen=True, slots=True)
-class LockedPayment:
-    payment: Payment
-    processing: Processing
-    now: datetime
+    def apply(self, state: DomainProcessing) -> None:
+        self.current_event_id = state.current_event_id
+        self.lease_id = state.lease_id
+        self.lease_until = state.lease_until
+        self.gateway_outcome = state.gateway_outcome
+        self.gateway_ready_at = state.gateway_ready_at
+        self.webhook_attempt = state.webhook_attempt
+        self.webhook_state = state.webhook_state.value
+        self.webhook_delivered_at = state.webhook_delivered_at

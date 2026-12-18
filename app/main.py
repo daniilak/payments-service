@@ -34,7 +34,7 @@ def create_app(settings: Settings, *, engine: AsyncEngine | None = None) -> Fast
     app = FastAPI(title="Сервис процессинга платежей", version="2.0.0", lifespan=lifespan, openapi_url=None)
     service = PaymentService(PaymentRepository(sessions))
     app.include_router(create_router(service, settings.api_key, settings.api_prefix))
-    install_monitoring(app, settings.api_key, engine)
+    install_monitoring(app, settings.api_key, engine, metrics_key=settings.metrics_key)
 
     protected = [Depends(api_key_dependency(settings.api_key))]
 

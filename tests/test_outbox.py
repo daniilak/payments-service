@@ -35,6 +35,22 @@ async def test_bad_event_is_quarantined_and_batch_continues(settings):
     )
 
 
+async def test_publish_observer_reports_only_real_attempts(settings):
+    store, publisher = AsyncMock(), AsyncMock()
+    failed, confirmed = claim(), claim()
+    store.claim.side_effect = [replace(claim(), payload=[]), failed, None, None, confirmed, None]
+    publisher.publish_created.side_effect = [TimeoutError(), None]
+    attempts = []
+    relay = OutboxRelay(
+        store, publisher, settings, on_publish=lambda event_id, success: attempts.append((event_id, success))
+    )
+    await relay.publish_pending()
+    await relay.publish_pending()
+    assert attempts == [(failed.id, False)]
+    await relay.publish_pending()
+    assert attempts == [(failed.id, False), (confirmed.id, True)]
+
+
 async def test_backoff_is_bounded_and_exhausted_event_stays_failed(settings, caplog):
     settings = settings.model_copy(update={"outbox_max_attempts": 12, "outbox_batch_limit": 4})
     store, publisher = AsyncMock(), AsyncMock()

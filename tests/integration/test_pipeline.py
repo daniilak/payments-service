@@ -45,7 +45,7 @@ async def merchant(monkeypatch):
 
         async def local_address(host, target_port):
             assert host == "merchant.example" and target_port == port
-            return "127.0.0.1"
+            return ["127.0.0.1"]
 
         monkeypatch.setattr("app.presenter.integrations.webhook._resolve", local_address)
         monkeypatch.setattr(httpx, "AsyncHTTPTransport", partial(httpx.AsyncHTTPTransport, verify=client_context))

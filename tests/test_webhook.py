@@ -77,6 +77,10 @@ def test_accepts_https_without_dns(url):
         "client..example",
         "client.example\r\n",
         "client.example bad",
+        "K.example",
+        "client.example/%",
+        "client.example/%2g",
+        "client.example/path?bad=%zz",
         "a." + "x" * 64,
     ],
 )
@@ -154,6 +158,27 @@ async def test_unsafe_address_in_any_answer_blocks_delivery(dns, post):
         await client.deliver("https://localhost", uuid4(), {})
     dns.assert_awaited_once()
     post.assert_not_awaited()
+
+
+async def test_unreachable_first_ip_falls_back_to_a_checked_address(dns, post):
+    ipv6 = "2001:4860:4860::8888"
+    dns.return_value = [_answer(ipv6), _answer(ipv6), _answer(PUBLIC)]
+    post.side_effect = [httpx.ConnectError("no IPv6 route"), httpx.Response(204)]
+    await WebhookClient(SECRET, 1).deliver(URL, uuid4(), {})
+    dns.assert_awaited_once()
+    requests = [call.args[0] for call in post.await_args_list]
+    assert [request.url.host for request in requests] == [ipv6, PUBLIC]
+    assert all(request.extensions["sni_hostname"] == "client.example" for request in requests)
+    assert all(request.headers["Host"] == "client.example:8443" for request in requests)
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError("lost response"), httpx.WriteError("partial write")])
+async def test_no_fallback_after_possible_post(dns, post, error):
+    dns.return_value = [_answer(PUBLIC), _answer("2001:4860:4860::8888")]
+    post.side_effect = error
+    with pytest.raises(RetryableError):
+        await WebhookClient(SECRET, 1).deliver(URL, uuid4(), {})
+    post.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

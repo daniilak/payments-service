@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
-from app.model.payment import Payment
+from app.domain.payment import Payment, PaymentCurrency, PaymentStatus
 from app.presenter.errors import IdempotencyConflict, PaymentNotFound
 
 
@@ -21,10 +21,10 @@ class PaymentStore(Protocol):
 class PaymentRecord:
     id: uuid.UUID
     amount: Decimal
-    currency: str
+    currency: PaymentCurrency
     description: str
     metadata: dict[str, Any]
-    status: str
+    status: PaymentStatus
     idempotency_key: str
     webhook_url: str
     created_at: datetime
@@ -35,10 +35,10 @@ def snapshot(payment: Payment) -> PaymentRecord:
     return PaymentRecord(
         id=payment.id,
         amount=payment.amount,
-        currency=payment.currency.value,
+        currency=payment.currency,
         description=payment.description,
         metadata=copy.deepcopy(payment.payment_metadata),
-        status=payment.status.value,
+        status=payment.status,
         idempotency_key=payment.idempotency_key,
         webhook_url=payment.webhook_url,
         created_at=payment.created_at,

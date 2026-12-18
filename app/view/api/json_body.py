@@ -1,11 +1,14 @@
 import json
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from fastapi.security import APIKeyHeader
+
+MAX_PAYMENT_BODY_BYTES = 1024 * 1024
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -20,6 +23,20 @@ def _reject_constant(token: str) -> None:
 
 
 class _PaymentRequest(Request):
+    async def stream(self) -> AsyncGenerator[bytes, None]:
+        length = self.headers.get("content-length")
+        if length is not None:
+            if not length.isascii() or not length.isdecimal() or len(length) > 20:
+                raise HTTPException(status_code=400, detail="Некорректный Content-Length")
+            if int(length) > MAX_PAYMENT_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Слишком большое тело запроса")
+        size = 0
+        async for chunk in super().stream():
+            size += len(chunk)
+            if size > MAX_PAYMENT_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Слишком большое тело запроса")
+            yield chunk
+
     async def json(self) -> Any:
         # FastAPI calls request.json() before running Pydantic validators.
         # Decimal(str(float)) at that point can already have lost cents.
@@ -34,15 +51,21 @@ class _PaymentRequest(Request):
             raise HTTPException(status_code=422, detail="Некорректный JSON") from exc
 
 
-class PaymentRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handler = super().get_route_handler()
+def payment_route(authenticate: APIKeyHeader) -> type[APIRoute]:
+    class PaymentRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            handler = super().get_route_handler()
 
-        async def handle(request: Request) -> Response:
-            try:
-                return await handler(_PaymentRequest(request.scope, request.receive))
-            except RequestValidationError as exc:
-                # FastAPI's default validation response echoes untrusted input.
-                raise HTTPException(status_code=422, detail="Некорректные параметры платежа") from exc
+            async def handle(request: Request) -> Response:
+                # FastAPI normally reads the entire body before resolving security dependencies.
+                if self.body_field is not None:
+                    await authenticate(request)
+                try:
+                    return await handler(_PaymentRequest(request.scope, request.receive))
+                except RequestValidationError as exc:
+                    # FastAPI's default validation response echoes untrusted input.
+                    raise HTTPException(status_code=422, detail="Некорректные параметры платежа") from exc
 
-        return handle
+            return handle
+
+    return PaymentRoute

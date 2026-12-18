@@ -11,13 +11,12 @@ from app.failures import PermanentError, RetryableError
 from app.webhook_policy import public_ip, validate_webhook_url
 
 
-async def _resolve(host: str, port: int) -> str:
+async def _resolve(host: str, port: int) -> list[str]:
     answers = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not answers:
         raise RetryableError("webhook DNS returned no addresses")
     # Reject mixed public/private DNS answers. Only a checked numeric IP reaches the socket.
-    addresses = [public_ip(str(answer[4][0])) for answer in answers]
-    return addresses[0]
+    return list(dict.fromkeys(public_ip(str(answer[4][0])) for answer in answers))
 
 
 class WebhookClient:
@@ -30,8 +29,17 @@ class WebhookClient:
             async with asyncio.timeout(self._timeout):
                 target = httpx.URL(validate_webhook_url(url))
                 host = target.raw_host.decode("ascii")
-                address = await _resolve(host, target.port or 443)
-                status = await self._post(target, address, payment_id, body)
+                addresses = await _resolve(host, target.port or 443)
+                for address in addresses:
+                    try:
+                        status = await self._post(target, address, payment_id, body)
+                        break
+                    except httpx.ConnectError:
+                        # Only connection setup is safe to repeat within this delivery.
+                        # Write/read errors may mean the merchant already processed the POST.
+                        continue
+                else:
+                    raise RetryableError("webhook connection failed")
         except (ValueError, httpx.InvalidURL) as exc:
             raise PermanentError("unsafe or invalid webhook destination") from exc
         except (OSError, httpx.TransportError) as exc:

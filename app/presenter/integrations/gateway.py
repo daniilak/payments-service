@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
 
-from app.model.payment import PaymentStatus
+from app.domain.payment import PaymentStatus
 
 
 @dataclass(frozen=True, slots=True)

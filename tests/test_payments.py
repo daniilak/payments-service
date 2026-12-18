@@ -1,15 +1,17 @@
 import json
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from app.domain.payment import DomainError, Payment, PaymentStatus, StatusTransitionError, parse_amount
 from app.formatting import format_amount, format_utc
-from app.model.payment import DomainError, Payment, PaymentStatus, StatusTransitionError, parse_amount
+from app.model.payment import Payment as PaymentRow
 from app.presenter.payments import PaymentService
+from app.view.api.json_body import MAX_PAYMENT_BODY_BYTES
 from app.view.api.router import create_router
 
 URL = "/api/v1/payments"
@@ -62,11 +64,43 @@ def test_payment_can_only_complete_once(outcome):
 
 
 def test_no_rounding_or_binary_float_inputs():
+    with localcontext(prec=6):
+        assert format_amount(parse_amount("9999999999999999.99")) == "9999999999999999.99"
     assert format_amount(parse_amount(10)) == "10.00"
     assert format_amount(parse_amount("0.01")) == "0.01"
     for invalid in (1.23, True, None, "1_000", "1.000", Decimal("NaN"), Decimal("Infinity"), Decimal("0.001")):
         with pytest.raises(DomainError):
             parse_amount(invalid)
+
+
+def test_domain_and_orm_do_not_share_mutable_state():
+    payment = Payment.create(
+        **{**BODY, "amount": Decimal("10.50")},
+        description="",
+        metadata={"nested": [{"quantity": 3}]},
+        idempotency_key="key",
+    )
+    row = PaymentRow.from_domain(payment)
+    restored = row.to_domain()
+    assert restored == payment
+    assert not hasattr(restored, "_sa_instance_state")
+    restored.payment_metadata["nested"][0]["quantity"] = 4
+    row.payment_metadata["nested"][0]["quantity"] = 5
+    assert payment.payment_metadata["nested"][0]["quantity"] == 3
+    assert restored.payment_metadata["nested"][0]["quantity"] == 4
+    restored.complete(PaymentStatus.SUCCEEDED, datetime.now(UTC))
+    assert row.status == payment.status == PaymentStatus.PENDING
+
+
+def test_creation_requires_an_aware_timestamp():
+    with pytest.raises(DomainError, match="created_at"):
+        Payment.create(
+            **{**BODY, "amount": Decimal("10.50")},
+            description="",
+            metadata={},
+            idempotency_key="key",
+            now=datetime(2026, 1, 1),
+        )
 
 
 async def test_router_instances_do_not_share_auth_or_state(client, store):
@@ -85,7 +119,7 @@ async def test_schema_documents_auth_and_errors(client):
     schema = (await client.get("/openapi.json")).json()
     post = schema["paths"][URL]["post"]
     assert post["security"]
-    assert {"202", "401", "409", "422"} <= post["responses"].keys()
+    assert {"202", "401", "409", "413", "422", "503"} <= post["responses"].keys()
     key = next(p for p in post["parameters"] if p["name"] == "Idempotency-Key")
     assert key["required"] and key["schema"]["maxLength"] == 255
     amount = schema["components"]["schemas"]["PaymentCreateRequest"]["properties"]["amount"]
@@ -141,7 +175,7 @@ async def test_auth_and_idempotency_headers(client, settings):
     path = f"{URL}/{uuid4()}"
     assert (await client.get(path)).status_code == 404
     assert (await client.get(f"{URL}/bad-id")).status_code == 422
-    for key in ("", " ", "k" * 256):
+    for key in ("", " ", "k" * 256, "order\t42"):
         assert (await client.post(URL, json=BODY, headers={"Idempotency-Key": key})).status_code == 422
     doubled = [("Idempotency-Key", "one"), ("Idempotency-Key", "two")]
     assert (await client.post(URL, json=BODY, headers=doubled)).status_code == 422
@@ -151,6 +185,36 @@ async def test_auth_and_idempotency_headers(client, settings):
     for headers in ({}, {"X-API-Key": "wrong"}, [("X-API-Key", settings.api_key), ("X-API-Key", "other")]):
         assert (await client.post(URL, json=BODY, headers=headers)).status_code == 401
         assert (await client.get(path, headers=headers)).status_code == 401
+
+
+async def test_auth_precedes_body_read_and_json_parsing(client, store):
+    del client.headers["X-API-Key"]
+    headers = {"Content-Type": "application/json"}
+
+    async def unreadable():
+        pytest.fail("unauthenticated body was read")
+        yield b""
+
+    for body in (b"{", b"{}", unreadable(), b"x" * (MAX_PAYMENT_BODY_BYTES + 1)):
+        assert (await client.post(URL, content=body, headers=headers)).status_code == 401
+    assert not store.payments
+
+
+async def test_post_size_limit_including_chunked_requests(client, store):
+    headers = {"Content-Type": "application/json"}
+    exact = json.dumps(BODY).encode().ljust(MAX_PAYMENT_BODY_BYTES)
+
+    async def chunks():
+        yield exact
+        yield b" "
+        pytest.fail("request was read beyond the limit")
+
+    for body in (exact + b" ", chunks()):
+        result = await client.post(URL, content=body, headers=headers)
+        assert result.status_code == 413
+        assert result.json().keys() == {"detail"}
+    assert not store.payments
+    assert (await client.post(URL, content=exact, headers=headers)).status_code == 202
 
 
 @pytest.mark.parametrize(

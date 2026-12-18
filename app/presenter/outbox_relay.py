@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Protocol
 from uuid import UUID
@@ -29,10 +30,18 @@ class EventPublisher(Protocol):
 
 
 class OutboxRelay:
-    def __init__(self, store: OutboxStore, publisher: EventPublisher, settings: Settings) -> None:
+    def __init__(
+        self,
+        store: OutboxStore,
+        publisher: EventPublisher,
+        settings: Settings,
+        *,
+        on_publish: Callable[[UUID, bool], None] | None = None,
+    ) -> None:
         self._store = store
         self._publisher = publisher
         self._settings = settings
+        self._on_publish = on_publish
 
     async def publish_pending(self) -> None:
         batch = self._settings.outbox_batch_limit
@@ -63,6 +72,9 @@ class OutboxRelay:
                 error = type(exc).__name__[:128]
                 if claim.attempts + 1 < self._settings.outbox_max_attempts:
                     retry_in = timedelta(seconds=2**claim.attempts if claim.attempts < 9 else 300)
+            # An idle batch and an invalid payload say nothing about the broker route.
+            if self._on_publish is not None:
+                self._on_publish(claim.id, error is None)
 
         if not await self._store.finish(claim, error=error, retry_in=retry_in):
             logger.warning("Outbox lease lost event=%s", claim.id)

@@ -7,7 +7,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import DatabaseSettings
-from app.model import outbox, payment, processing  # noqa: F401  register mappings
+from app.model import outbox, payment, processing, replay  # noqa: F401  register mappings
 from app.model.base import Base
 
 config = context.config

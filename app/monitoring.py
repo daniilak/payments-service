@@ -7,16 +7,48 @@ from time import perf_counter
 from alembic.script import ScriptDirectory
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
-from sqlalchemy import text
+from sqlalchemy import and_, column, func, select, table, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.middleware.base import RequestResponseEndpoint
 
+from app.model.outbox import OutboxEvent
+from app.model.payment import Payment
+from app.model.processing import Processing
 from app.view.api.auth import api_key_dependency
 
 logger = logging.getLogger(__name__)
 
-Check = Callable[[], Awaitable[bool]]
-Collect = Callable[[CollectorRegistry], Awaitable[None]]
+WorkerCheck = Callable[[CollectorRegistry | None], Awaitable[bool]]
+
+
+async def storage_ready(engine: AsyncEngine, head: str | None, *, worker: bool) -> bool:
+    version = table("alembic_version", column("version_num"))
+    if worker:
+        writes = [
+            ("payments", "UPDATE"),
+            ("processing", "INSERT"),
+            ("processing", "UPDATE"),
+            ("outbox", "UPDATE"),
+            ("outbox", "DELETE"),
+        ]
+    else:
+        writes = [("payments", "INSERT"), ("outbox", "INSERT"), ("processing", "INSERT")]
+    writable = and_(
+        func.current_setting("transaction_read_only") == "off",
+        *(func.has_table_privilege(name, permission) for name, permission in writes),
+    )
+    async with engine.connect() as db:
+        current, allowed = (await db.execute(select(version.c.version_num, writable))).one()
+        if current != head or not allowed:
+            return False
+        # Resolve all mapped columns and SELECT permissions without reading payment data.
+        await db.execute(
+            select(Payment, Processing, OutboxEvent)
+            .join_from(Payment, Processing)
+            .join_from(Payment, OutboxEvent)
+            .limit(0)
+        )
+    return True
 
 
 async def collect_storage(engine: AsyncEngine, registry: CollectorRegistry) -> None:
@@ -46,8 +78,8 @@ def install_monitoring(
     api_key: str,
     engine: AsyncEngine,
     *,
-    check: Check | None = None,
-    collect: Collect | None = None,
+    metrics_key: str | None = None,
+    check: WorkerCheck | None = None,
 ) -> CollectorRegistry:
     head = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic")).get_current_head()
     registry = CollectorRegistry()
@@ -67,40 +99,59 @@ def install_monitoring(
             calls.labels(route, str(status)).inc()
             latency.labels(route).observe(perf_counter() - started)
 
-    router = APIRouter(dependencies=[Depends(api_key_dependency(api_key))], include_in_schema=False)
+    router = APIRouter(include_in_schema=False)
+    protected = [Depends(api_key_dependency(api_key))]
+    metrics_auth = [Depends(api_key_dependency(api_key, additional_key=metrics_key))]
 
-    @router.get("/health")
+    @router.get("/health", dependencies=protected)
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @router.get("/ready")
+    async def probe(snapshot: CollectorRegistry | None = None) -> bool:
+        async with asyncio.timeout(3):
+            database_ok = await storage_ready(engine, head, worker=check is not None)
+            worker_ok = check is None or await check(snapshot)
+            return database_ok and worker_ok
+
+    @router.get("/ready", dependencies=protected)
     async def ready() -> dict[str, str]:
         try:
-            async with asyncio.timeout(3):
-                async with engine.connect() as db:
-                    version = (await db.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-                if version == head and (check is None or await check()):
-                    return {"status": "ready"}
+            if await probe():
+                return {"status": "ready"}
         except Exception as exc:
             logger.warning("Readiness probe failed: %s", type(exc).__name__)
         raise HTTPException(503, "not ready")
 
-    @router.get("/metrics")
-    async def metrics() -> Response:
-        # Use a scrape-local registry so a failed probe cannot serve stale values.
+    async def collect_snapshot() -> bytes:
         snapshot = CollectorRegistry()
-        up = Gauge("payments_collection_up", "Dependency metrics available", registry=snapshot)
+        worker_ready = False
         try:
             async with asyncio.timeout(4):
-                if collect is None:
+                if check is None:
                     await collect_storage(engine, snapshot)
                 else:
-                    await collect(snapshot)
-            up.set(1)
+                    worker_ready = await probe(snapshot)
+            success = True
         except Exception as exc:
             logger.warning("Metrics collection failed: %s", type(exc).__name__)
-            up.set(0)
-        return Response(generate_latest(registry) + generate_latest(snapshot), media_type=CONTENT_TYPE_LATEST)
+            # Never expose a partially filled snapshot, including placeholder zeros.
+            snapshot = CollectorRegistry()
+            success = False
+        Gauge("payments_collection_up", "Dependency metrics available", registry=snapshot).set(success)
+        if check is not None:
+            Gauge("payments_worker_ready", "Worker readiness at scrape time", registry=snapshot).set(worker_ready)
+        return generate_latest(snapshot)
+
+    collecting: asyncio.Task[bytes] | None = None
+
+    @router.get("/metrics", dependencies=metrics_auth)
+    async def metrics() -> Response:
+        nonlocal collecting
+        # Concurrent scrapes share one in-flight aggregate. Never reuse a completed sample.
+        if collecting is None or collecting.done():
+            collecting = asyncio.create_task(collect_snapshot())
+        snapshot = await asyncio.shield(collecting)
+        return Response(generate_latest(registry) + snapshot, media_type=CONTENT_TYPE_LATEST)
 
     app.include_router(router)
     return registry

@@ -52,4 +52,4 @@ async def test_second_runner_waits_for_migration_lock(empty_database: AsyncEngin
             await asyncio.sleep(0.1)
             assert not task.done()
         await asyncio.wait_for(task, timeout=10)
-        assert await second.scalar(text("SELECT version_num FROM alembic_version")) == "0004_constraint_names"
+        assert await second.scalar(text("SELECT version_num FROM alembic_version")) == "0005_replays"

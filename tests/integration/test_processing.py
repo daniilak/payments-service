@@ -7,10 +7,13 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select
 
+from app.domain.payment import PaymentStatus
 from app.failures import BusyError, PermanentError, RetryableError
-from app.model.payment import Payment, PaymentStatus
+from app.model.outbox import OutboxEvent
+from app.model.payment import Payment
 from app.model.processing import Processing
 from app.model.processing_store import SqlProcessingStore
+from app.model.replay_store import schedule_replay
 from app.presenter.integrations.gateway import EmulatedGateway
 from app.presenter.integrations.webhook import WebhookClient
 from app.presenter.processing import PaymentProcessor
@@ -91,7 +94,7 @@ async def test_crash_during_gateway_then_competing_redeliveries(sessions):
                 state = await session.get(Processing, payment_id)
                 assert state.lease_id != token
                 with pytest.raises(BusyError):
-                    state.require_owner(token, datetime.now(UTC))
+                    state.to_domain().require_owner(token, datetime.now(UTC))
             results = await asyncio.gather(
                 *(worker(sessions, gateway, webhook).handle(payment_id, 1) for _ in range(4)),
                 return_exceptions=True,
@@ -143,3 +146,85 @@ async def test_race_on_first_processing_row(sessions, settings, monkeypatch):
     deliver.assert_awaited_once()
     with pytest.raises(PermanentError):
         await build_processor(sessions, settings).handle(uuid4(), 1)
+
+
+async def test_only_matching_outbox_event_claims_payment_even_after_pruning(sessions):
+    payment_id = await create_payment(sessions)
+    original = OutboxEvent.for_payment_created(payment_id, datetime.now(UTC))
+    async with sessions.begin() as session:
+        session.add(original)
+
+    gateway = Mock(wraps=EmulatedGateway(1, 0, 0))
+    webhook = AsyncMock()
+    webhook.deliver.side_effect = [RetryableError(), None]
+    processor = worker(sessions, gateway, webhook)
+    await processor.handle(payment_id, 3, uuid4())
+    async with sessions() as session:
+        assert await session.get(Processing, payment_id) is None
+        assert (await session.get(Payment, payment_id)).status == PaymentStatus.PENDING
+    gateway.plan.assert_not_called()
+    webhook.deliver.assert_not_awaited()
+
+    with pytest.raises(RetryableError):
+        await processor.handle(payment_id, 1, original.id)
+    async with sessions.begin() as session:
+        state = await session.get(Processing, payment_id)
+        assert state.current_event_id == original.id
+        assert state.webhook_attempt == 1
+        await session.delete(original)
+
+    await processor.handle(payment_id, 3, uuid4())
+    await processor.handle(payment_id, 2, None)
+    webhook.deliver.assert_awaited_once()
+    await processor.handle(payment_id, 2, original.id)
+    assert webhook.deliver.await_count == 2
+    assert webhook.deliver.await_args_list[0] == webhook.deliver.await_args_list[1]
+    gateway.plan.assert_called_once_with(payment_id)
+    async with sessions() as session:
+        state = await session.get(Processing, payment_id)
+        assert state.current_event_id == original.id
+        assert state.webhook_state == "delivered" and state.webhook_attempt == 2
+
+
+async def test_legacy_payment_does_not_bind_an_unverified_correlation_id(sessions):
+    payment_id = await create_payment(sessions, completed=True)
+    webhook = AsyncMock()
+    processor = worker(sessions, Mock(), webhook)
+    await processor.handle(payment_id, 1, uuid4())
+    webhook.deliver.assert_awaited_once()
+    async with sessions() as session:
+        state = await session.get(Processing, payment_id)
+        assert state.current_event_id is None
+        assert state.webhook_state == "delivered"
+
+
+async def test_manual_replay_only_resends_the_original_webhook(sessions):
+    payment_id = await create_payment(sessions)
+    original = OutboxEvent.for_payment_created(payment_id, datetime.now(UTC))
+    original.published_at = datetime.now(UTC)
+    async with sessions.begin() as session:
+        session.add(original)
+
+    gateway = Mock(wraps=EmulatedGateway(0, 0, 0))
+    webhook = AsyncMock()
+    webhook.deliver.side_effect = [PermanentError(), None]
+    processor = worker(sessions, gateway, webhook)
+    with pytest.raises(PermanentError):
+        await processor.handle(payment_id, 1, original.id)
+    replay_id = await schedule_replay(sessions, "dlq", payment_id, original.id, apply=True)
+    assert replay_id not in (None, original.id)
+
+    # A late copy of the failed delivery must not use the new budget.
+    await processor.handle(payment_id, 3, original.id)
+    await processor.handle(payment_id, 1, None)
+    webhook.deliver.assert_awaited_once()
+    await processor.handle(payment_id, 1, replay_id)
+    await processor.handle(payment_id, 1, replay_id)
+    gateway.plan.assert_called_once_with(payment_id)
+    assert webhook.deliver.await_count == 2
+    assert webhook.deliver.await_args_list[0] == webhook.deliver.await_args_list[1]
+    async with sessions() as session:
+        assert (await session.get(Payment, payment_id)).status == PaymentStatus.FAILED
+        state = await session.get(Processing, payment_id)
+        assert state.current_event_id == replay_id
+        assert state.webhook_state == "delivered" and state.webhook_attempt == 1

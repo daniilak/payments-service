@@ -3,7 +3,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
-from app.model.payment import AMOUNT_MAX, DESCRIPTION_MAX_LENGTH, PaymentCurrency, parse_amount
+from app.domain.payment import AMOUNT_MAX, DESCRIPTION_MAX_LENGTH, PaymentCurrency, PaymentStatus, parse_amount
 
 
 class PaymentCreateRequest(BaseModel):
@@ -21,17 +21,17 @@ class PaymentCreateRequest(BaseModel):
 
 class PaymentAccepted(BaseModel):
     payment_id: str
-    status: str
+    status: PaymentStatus
     created_at: str
 
 
 class PaymentDetails(BaseModel):
     payment_id: str
     amount: str
-    currency: str
+    currency: PaymentCurrency
     description: str
     metadata: dict[str, Any]
-    status: str
+    status: PaymentStatus
     idempotency_key: str
     webhook_url: str
     created_at: str

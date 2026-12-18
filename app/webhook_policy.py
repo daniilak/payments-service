@@ -5,6 +5,7 @@ from ipaddress import IPv6Address, ip_address, ip_network
 from urllib.parse import urlsplit
 
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 _LOCAL_SUFFIXES = (".localhost", ".local", ".localdomain", ".internal", ".lan", ".home.arpa")
 _GLOBAL_V6 = ip_network("2000::/3")
 _AZURE_PLATFORM = ip_address("168.63.129.16")
@@ -28,8 +29,10 @@ def validate_webhook_url(url: str) -> str:
         raise ValueError("invalid webhook URL")
     parsed = urlsplit(url)
     host = parsed.hostname
-    if parsed.scheme != "https" or not host or parsed.port == 0 or "%" in host:
+    if parsed.scheme != "https" or not host or not parsed.netloc.isascii() or parsed.port == 0 or "%" in host:
         raise ValueError("expected an absolute HTTPS webhook URL without credentials")
+    if _BAD_ESCAPE.search(parsed.path) or _BAD_ESCAPE.search(parsed.query):
+        raise ValueError("invalid percent escape in webhook URL")
     authority = f"[{host}]" if ":" in host else host
     if parsed.port:
         authority += f":{parsed.port}"

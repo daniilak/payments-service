@@ -1,29 +1,28 @@
 import secrets
-from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request
 from fastapi.security import APIKeyHeader
+from starlette.requests import HTTPConnection
 
-from app.model.payment import IDEMPOTENCY_KEY_MAX_LENGTH, DomainError, validate_key
+from app.domain.payment import IDEMPOTENCY_KEY_MAX_LENGTH, DomainError, validate_key
 
 
-def api_key_dependency(api_key: str) -> Callable[..., Awaitable[None]]:
-    expected = api_key.encode()
-    header = APIKeyHeader(name="X-API-Key", auto_error=False)
+def api_key_dependency(api_key: str, *, additional_key: str | None = None) -> APIKeyHeader:
+    expected = tuple(key.encode() for key in (api_key, additional_key) if key)
 
-    async def require_api_key(
-        request: Request,
-        x_api_key: Annotated[str | None, Depends(header)],
-    ) -> None:
-        if (
-            x_api_key is None
-            or len(request.headers.getlist("X-API-Key")) != 1
-            or not secrets.compare_digest(x_api_key.encode(), expected)
-        ):
+    class CheckedHeader(APIKeyHeader):
+        async def __call__(self, request: HTTPConnection) -> str:
+            values = request.headers.getlist(self.model.name)
+            if len(values) == 1:
+                provided = values[0].encode()
+                # Evaluate all candidates, including when the primary key matched.
+                matches = [secrets.compare_digest(provided, key) for key in expected]
+                if any(matches):
+                    return values[0]
             raise HTTPException(status_code=401, detail="Неверный или отсутствующий API-ключ")
 
-    return require_api_key
+    return CheckedHeader(name="X-API-Key", scheme_name="APIKeyHeader")
 
 
 async def require_idempotency_key(

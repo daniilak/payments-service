@@ -6,13 +6,16 @@ from uuid import uuid4
 
 from sqlalchemy import func, select, update
 
+from app.domain.payment import Payment
 from app.model.outbox import OutboxEvent
 from app.model.outbox_store import SqlOutboxStore
-from app.model.payment import Payment
+from app.model.processing import Processing
 from app.model.repositories import PaymentRepository
 from app.payment_events import PaymentCreated
 from app.presenter.integrations.broker import RabbitPublisher, create_broker, declare_topology, payment_queue
+from app.presenter.integrations.webhook import WebhookClient
 from app.presenter.outbox_relay import OutboxRelay
+from app.presenter.processing_factory import build_processor
 
 
 async def insert_event(sessions):
@@ -111,6 +114,31 @@ async def test_cleanup_only_removes_old_publications_in_small_batches(sessions, 
             ids = set(await session.scalars(select(OutboxEvent.id)))
             assert len(ids.intersection(old)) == remaining
             assert ids.issuperset({fresh, failed, pending})
+
+
+async def test_payment_knows_its_event_even_if_pruning_precedes_first_delivery(sessions, settings, monkeypatch):
+    event_id = await insert_event(sessions)
+    store = SqlOutboxStore(sessions)
+    await OutboxRelay(store, AsyncMock(), settings).publish_pending()
+    async with sessions.begin() as session:
+        event = await session.get(OutboxEvent, event_id)
+        payment_id = event.aggregate_id
+        event.published_at = func.now() - timedelta(days=2)
+    await store.prune(timedelta(days=1), limit=1)
+
+    deliver = AsyncMock()
+    monkeypatch.setattr(WebhookClient, "deliver", deliver)
+    processor = build_processor(sessions, settings)
+    await processor.handle(payment_id, 1, None)
+    await processor.handle(payment_id, 3, uuid4())
+    deliver.assert_not_awaited()
+    async with sessions() as session:
+        assert await session.get(OutboxEvent, event_id) is None
+        state = await session.get(Processing, payment_id)
+        assert state.current_event_id == event_id
+        assert state.webhook_attempt == 0 and state.gateway_outcome is None
+    await processor.handle(payment_id, 1, event_id)
+    deliver.assert_awaited_once()
 
 
 async def test_outbox_retries_after_rabbit_route_repair(sessions, rabbit_settings):

@@ -25,6 +25,7 @@ class Settings(DatabaseSettings):
     rabbitmq_url: str = Field(pattern=r"^amqps?://.+", repr=False)
     api_key: str = Field(repr=False)
     webhook_secret: str = Field(min_length=32, repr=False)
+    metrics_key: str | None = Field(default=None, min_length=32, repr=False)
     api_host: str = "127.0.0.1"
     api_port: Port = 8000
     worker_port: Port = 8001
@@ -56,9 +57,16 @@ class Settings(DatabaseSettings):
     attempt_header: Name = "x-attempt"
     event_type: Literal["payment.created"] = "payment.created"
 
-    @field_validator("api_key", "webhook_secret")
+    @field_validator("metrics_key", mode="before")
     @classmethod
-    def validate_secret(cls, value: str) -> str:
+    def optional_metrics_key(cls, value: object) -> object:
+        return None if value == "" else value
+
+    @field_validator("api_key", "webhook_secret", "metrics_key")
+    @classmethod
+    def validate_secret(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if not value or any(not 33 <= ord(char) <= 126 for char in value):
             raise ValueError("expected a non-empty ASCII secret without whitespace")
         return value
@@ -69,8 +77,8 @@ class Settings(DatabaseSettings):
 
     @model_validator(mode="after")
     def validate_runtime(self) -> Self:
-        if self.api_key == self.webhook_secret:
-            raise ValueError("use independent API and webhook secrets")
+        if self.api_key == self.webhook_secret or self.metrics_key in (self.api_key, self.webhook_secret):
+            raise ValueError("use independent API, webhook and metrics secrets")
         if self.gateway_delay_min_seconds > self.gateway_delay_max_seconds:
             raise ValueError("invalid gateway delay range")
         if self.processing_lease_seconds <= max(self.gateway_delay_max_seconds, self.webhook_timeout_seconds):

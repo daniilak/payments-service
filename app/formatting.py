@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from app.model.payment import normalize_amount
+from app.domain.payment import normalize_amount
 
 
 def format_amount(amount: Decimal) -> str:

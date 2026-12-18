@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class Processor(Protocol):
-    async def handle(self, payment_id: UUID, attempt: int) -> None: ...
+    async def handle(self, payment_id: UUID, attempt: int, event_id: UUID | None = None) -> None: ...
 
 
 class RetryPublisher(Protocol):
@@ -47,8 +47,16 @@ class PaymentConsumer:
             await message.reject(requeue=False)
             return
 
+        # FastStream synthesizes a random correlation_id for messages without one.
+        # A retry must not turn such a legacy delivery into a different outbox event.
+        correlation_id = message.raw_message.correlation_id or "legacy"
         try:
-            await self._process(event.payment_id, attempt)
+            event_id = UUID(correlation_id)
+        except ValueError:
+            event_id = None
+
+        try:
+            await self._process(event.payment_id, attempt, event_id)
         except PermanentError:
             logger.warning("Permanent payment error payment=%s attempt=%d", event.payment_id, attempt)
             await message.reject(requeue=False)
@@ -70,7 +78,7 @@ class PaymentConsumer:
             await message.reject(requeue=False)
             return
         try:
-            await self._publisher.schedule_retry(event, attempt, message.correlation_id)
+            await self._publisher.schedule_retry(event, attempt, correlation_id)
         except Exception as publish_error:
             # The source queue has a DLX. Keep the original body even if the retry route disappeared.
             logger.error("Retry publish failed payment=%s error=%s", event.payment_id, type(publish_error).__name__)
@@ -78,13 +86,13 @@ class PaymentConsumer:
         else:
             await message.ack()
 
-    async def _process(self, payment_id: UUID, attempt: int) -> None:
+    async def _process(self, payment_id: UUID, attempt: int, event_id: UUID | None) -> None:
         # Redelivery after a crash can precede expiry of the previous worker's lease.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.processing_lease_seconds
         while True:
             try:
-                await self._processor.handle(payment_id, attempt)
+                await self._processor.handle(payment_id, attempt, event_id)
                 return
             except BusyError as exc:
                 remaining = deadline - loop.time()

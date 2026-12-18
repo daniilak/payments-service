@@ -12,6 +12,7 @@ from app.payment_events import PaymentCreated
 def create_broker(settings: Settings) -> RabbitBroker:
     return RabbitBroker(
         settings.rabbitmq_url,
+        timeout=10,
         default_channel=Channel(prefetch_count=8, publisher_confirms=True, on_return_raises=True),
     )
 

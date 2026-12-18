@@ -1,6 +1,6 @@
 import os
 import sys
-from urllib.request import Request, urlopen
+from http.client import HTTPConnection
 
 
 def main() -> None:
@@ -13,10 +13,14 @@ def main() -> None:
         return
     if role in ("check-api", "check-consumer"):
         port = int(os.getenv("API_PORT", "8000") if role == "check-api" else os.getenv("WORKER_PORT", "8001"))
-        request = Request(f"http://127.0.0.1:{port}/ready", headers={"X-API-Key": os.environ["API_KEY"]})
-        with urlopen(request, timeout=4) as response:
-            if response.status != 200:
+        # Never pass the service key to a configured proxy or follow a redirect.
+        client = HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            client.request("GET", "/ready", headers={"X-API-Key": os.environ["API_KEY"]})
+            if client.getresponse().status != 200:
                 raise SystemExit(1)
+        finally:
+            client.close()
         return
     if role not in ("api", "consumer"):
         raise SystemExit(f"unknown role: {role}")
