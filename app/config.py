@@ -1,57 +1,89 @@
-from decimal import Decimal
+from itertools import pairwise
+from typing import Annotated, Literal, Self
 
-from pydantic import field_validator
+from pydantic import Field, PositiveFloat, PositiveInt, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+Port = Annotated[int, Field(ge=1, le=65535)]
+Name = Annotated[str, Field(min_length=1, max_length=240)]
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    database_url: str
-    rabbitmq_url: str
-    api_key: str
-    api_host: str
-    api_port: int
-    api_prefix: str
-    currencies: str
-    gateway_success_probability: float
-    gateway_delay_min_seconds: float
-    gateway_delay_max_seconds: float
-    webhook_timeout_seconds: float
-    outbox_interval_seconds: float
-    outbox_batch_limit: int
-    retry_limit: int
-    retry_ttl_ms: str
-    nack_delay_seconds: float
-    idempotency_key_max_length: int
-    description_max_length: int
-    amount_precision: int
-    amount_scale: int
-    amount_max: Decimal
-    payments_exchange: str
-    payments_dlx: str
-    payments_new_queue: str
-    payments_new_routing_key: str
-    payments_dlq: str
-    payments_dlq_routing_key: str
-    retry_queue_prefix: str
-    attempt_header: str
-    event_type: str
+class DatabaseSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+        allow_inf_nan=False,
+        hide_input_in_errors=True,
+    )
 
-    @field_validator("api_key")
+    database_url: str = Field(pattern=r"^postgresql\+asyncpg://.+", repr=False)
+
+
+class Settings(DatabaseSettings):
+    rabbitmq_url: str = Field(pattern=r"^amqps?://.+", repr=False)
+    api_key: str = Field(repr=False)
+    webhook_secret: str = Field(min_length=32, repr=False)
+    api_host: str = "127.0.0.1"
+    api_port: Port = 8000
+    worker_port: Port = 8001
+    api_prefix: str = Field(default="/api/v1", pattern=r"^(/[a-zA-Z0-9_-]+)+$")
+
+    gateway_success_probability: float = Field(default=0.9, ge=0, le=1)
+    gateway_delay_min_seconds: float = Field(default=2, ge=0)
+    gateway_delay_max_seconds: float = Field(default=5, ge=0)
+    webhook_timeout_seconds: PositiveFloat = 5
+    processing_lease_seconds: PositiveInt = 30
+
+    outbox_interval_seconds: PositiveFloat = 1
+    outbox_batch_limit: PositiveInt = 50
+    outbox_lease_seconds: PositiveInt = 30
+    outbox_max_attempts: PositiveInt = 10
+    outbox_retention_seconds: PositiveInt = 604800
+    publish_timeout_seconds: PositiveFloat = 5
+
+    retry_limit: int = Field(default=3, ge=1, le=10)
+    retry_ttl_ms: str = "1000,2000"
+    nack_delay_seconds: PositiveFloat = 1
+    payments_exchange: Name = "payments"
+    payments_dlx: Name = "payments.dlx"
+    payments_new_queue: Name = "payments.new"
+    payments_new_routing_key: Name = "payments.new"
+    payments_dlq: Name = "payments.dlq"
+    payments_dlq_routing_key: Name = "payments.dlq"
+    retry_queue_prefix: Name = "payments.retry"
+    attempt_header: Name = "x-attempt"
+    event_type: Literal["payment.created"] = "payment.created"
+
+    @field_validator("api_key", "webhook_secret")
     @classmethod
-    def api_key_present(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("API_KEY is empty")
+    def validate_secret(cls, value: str) -> str:
+        if not value or any(not 33 <= ord(char) <= 126 for char in value):
+            raise ValueError("expected a non-empty ASCII secret without whitespace")
         return value
 
     @property
-    def currency_set(self) -> set[str]:
-        return {item.strip() for item in self.currencies.split(",") if item.strip()}
-
-    @property
     def retry_ttls(self) -> list[int]:
-        return [int(item) for item in self.retry_ttl_ms.split(",") if item.strip()]
+        return [int(item) for item in self.retry_ttl_ms.split(",")] if self.retry_ttl_ms else []
 
-
-settings = Settings()
+    @model_validator(mode="after")
+    def validate_runtime(self) -> Self:
+        if self.api_key == self.webhook_secret:
+            raise ValueError("use independent API and webhook secrets")
+        if self.gateway_delay_min_seconds > self.gateway_delay_max_seconds:
+            raise ValueError("invalid gateway delay range")
+        if self.processing_lease_seconds <= max(self.gateway_delay_max_seconds, self.webhook_timeout_seconds):
+            raise ValueError("processing lease must outlast each external operation")
+        if self.outbox_lease_seconds <= self.publish_timeout_seconds:
+            raise ValueError("outbox lease must exceed publish timeout")
+        ttls = self.retry_ttls
+        if len(ttls) != self.retry_limit - 1 or any(not 0 < ttl <= 2**31 - 1 for ttl in ttls):
+            raise ValueError("set one positive TTL per retry")
+        if any(right != left * 2 for left, right in pairwise(ttls)):
+            raise ValueError("retry delays must double")
+        queues = [self.payments_new_queue, self.payments_dlq]
+        queues.extend(f"{self.retry_queue_prefix}.{index}" for index in range(1, self.retry_limit))
+        if len(queues) != len(set(queues)) or self.payments_exchange == self.payments_dlx:
+            raise ValueError("queues and exchanges must have distinct names")
+        return self

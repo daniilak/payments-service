@@ -1,40 +1,67 @@
-import logging
-from typing import Any
+import asyncio
+import hmac
+import json
+import socket
+import time
+from uuid import UUID
 
 import httpx
 
-from app.config import settings
+from app.failures import PermanentError, RetryableError
+from app.webhook_policy import public_ip, validate_webhook_url
 
-logger = logging.getLogger(__name__)
+
+async def _resolve(host: str, port: int) -> str:
+    answers = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not answers:
+        raise RetryableError("webhook DNS returned no addresses")
+    # Reject mixed public/private DNS answers. Only a checked numeric IP reaches the socket.
+    addresses = [public_ip(str(answer[4][0])) for answer in answers]
+    return addresses[0]
 
 
 class WebhookClient:
-    def __init__(self) -> None:
-        self._client: httpx.AsyncClient | None = None
+    def __init__(self, secret: str, timeout_seconds: float) -> None:
+        self._key = secret.encode()
+        self._timeout = timeout_seconds
 
-    async def start(self) -> None:
-        if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(settings.webhook_timeout_seconds), follow_redirects=False)
-
-    async def stop(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
-
-    async def deliver(self, url: str, body: dict[str, Any]) -> bool:
-        client = self._client
-        owns_client = client is None
-        if client is None:
-            client = httpx.AsyncClient(timeout=httpx.Timeout(settings.webhook_timeout_seconds), follow_redirects=False)
+    async def deliver(self, url: str, payment_id: UUID, body: dict[str, str]) -> None:
         try:
-            response = await client.post(url, json=body)
-        except httpx.HTTPError:
-            logger.warning("webhook request failed", exc_info=True)
-            return False
-        finally:
-            if owns_client:
-                await client.aclose()
-        if 200 <= response.status_code < 300:
-            return True
-        logger.warning("webhook status %s", response.status_code)
-        return False
+            async with asyncio.timeout(self._timeout):
+                target = httpx.URL(validate_webhook_url(url))
+                host = target.raw_host.decode("ascii")
+                address = await _resolve(host, target.port or 443)
+                status = await self._post(target, address, payment_id, body)
+        except (ValueError, httpx.InvalidURL) as exc:
+            raise PermanentError("unsafe or invalid webhook destination") from exc
+        except (OSError, httpx.TransportError) as exc:
+            raise RetryableError("webhook transport failed") from exc
+        if 200 <= status < 300:
+            return
+        if status in (408, 425, 429) or 500 <= status < 600:
+            raise RetryableError(f"webhook HTTP {status}")
+        raise PermanentError(f"webhook HTTP {status}")
+
+    async def _post(self, target: httpx.URL, address: str, payment_id: UUID, body: dict[str, str]) -> int:
+        payload = json.dumps(body, separators=(",", ":")).encode()
+        timestamp = str(int(time.time()))
+        signature = hmac.digest(self._key, timestamp.encode() + b"." + payload, "sha256")
+        request = httpx.Request(
+            "POST",
+            target.copy_with(host=address),
+            content=payload,
+            headers={
+                "Host": target.netloc.decode("ascii"),
+                "Content-Type": "application/json",
+                "Idempotency-Key": str(payment_id),
+                "X-Webhook-Timestamp": timestamp,
+                "X-Webhook-Signature": f"sha256={signature.hex()}",
+            },
+            extensions={"sni_hostname": target.raw_host.decode("ascii")},
+        )
+        # One transport per destination: no redirects, proxy lookup, shared cookies or
+        # TLS connection reuse between domains on the same IP. Ignore the response body.
+        async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+            response = await transport.handle_async_request(request)
+            await response.aclose()
+            return response.status_code

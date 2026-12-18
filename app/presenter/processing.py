@@ -1,73 +1,102 @@
 import asyncio
 import logging
-import random
-import uuid
-from datetime import datetime, timezone
-from typing import Any
+from contextlib import AbstractAsyncContextManager
+from datetime import timedelta
+from typing import Protocol
+from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-from app.config import settings
+from app.failures import PermanentError, RetryableError
 from app.formatting import format_amount, format_utc
 from app.model.payment import PaymentStatus
-from app.model.repositories import PaymentRepository
-from app.presenter.integrations.broker import RabbitPublisher
-from app.presenter.integrations.webhook import WebhookClient
+from app.model.processing import LockedPayment, WebhookState
 from app.presenter.payments import PaymentRecord, snapshot
 
 logger = logging.getLogger(__name__)
 
 
+class ProcessingStore(Protocol):
+    def locked(self, payment_id: UUID) -> AbstractAsyncContextManager[LockedPayment]: ...
+
+
+class GatewayEmulator(Protocol):
+    """Pure local decision. Waiting for it to take effect happens outside the lock."""
+
+    def plan(self, idempotency_key: UUID) -> tuple[PaymentStatus, timedelta]: ...
+
+
+class Webhook(Protocol):
+    async def deliver(self, url: str, payment_id: UUID, body: dict[str, str]) -> None: ...
+
+
 class PaymentProcessor:
     def __init__(
-        self, session_factory: async_sessionmaker[AsyncSession], publisher: RabbitPublisher, webhook: WebhookClient,
+        self,
+        store: ProcessingStore,
+        gateway: GatewayEmulator,
+        webhook: Webhook,
+        *,
+        lease_seconds: int,
+        retry_limit: int,
     ) -> None:
-        self._session_factory = session_factory
-        self._publisher = publisher
+        self._store = store
+        self._gateway = gateway
         self._webhook = webhook
+        self._lease = timedelta(seconds=lease_seconds)
+        self._retry_limit = retry_limit
 
-    async def handle(self, payment_id: uuid.UUID, attempt: int, message: dict[str, Any]) -> None:
-        record = await self._load(payment_id)
-        if record is None:
-            logger.info("payment %s missing", payment_id)
-            return
-        if record.status == PaymentStatus.PENDING.value:
-            await self._emulate(payment_id)
-            record = await self._load(payment_id)
-            if record is None:
+    async def handle(self, payment_id: UUID, attempt: int) -> None:
+        if not 1 <= attempt <= self._retry_limit:
+            raise PermanentError("invalid processing attempt")
+        async with self._store.locked(payment_id) as work:
+            token = work.processing.claim(attempt, work.now, self._lease)
+            if token is None:
                 return
-            if record.status == PaymentStatus.PENDING.value:
-                raise RuntimeError("payment stayed pending")
-        if not await self._webhook.deliver(record.webhook_url, _body(record)):
-            logger.warning("webhook failed payment=%s attempt=%s", payment_id, attempt)
-            await self._publisher.schedule_failed_attempt(dict(message), attempt)
-            return
-        logger.info("webhook delivered payment=%s status=%s", payment_id, record.status)
+            if work.payment.status == PaymentStatus.PENDING:
+                delay = self._prepare_gateway(work)
+                record = None
+            else:
+                record = snapshot(work.payment)
 
-    async def _load(self, payment_id: uuid.UUID) -> PaymentRecord | None:
-        async with self._session_factory() as session:
-            payment = await PaymentRepository(session).get_by_id(payment_id)
-            return None if payment is None else snapshot(payment)
+        if record is None:
+            await asyncio.sleep(delay)
+            record = await self._complete_gateway(payment_id, token)
+            logger.info("gateway payment=%s status=%s", payment_id, record.status)
 
-    async def _emulate(self, payment_id: uuid.UUID) -> None:
-        await asyncio.sleep(random.uniform(settings.gateway_delay_min_seconds, settings.gateway_delay_max_seconds))
-        outcome = (
-            PaymentStatus.SUCCEEDED
-            if random.random() < settings.gateway_success_probability
-            else PaymentStatus.FAILED
-        )
-        async with self._session_factory() as session:
-            async with session.begin():
-                payment = await PaymentRepository(session).get_for_update(payment_id)
-                if payment is None or payment.status != PaymentStatus.PENDING:
-                    return
-                payment.complete(outcome, datetime.now(timezone.utc))
-        logger.info("gateway payment=%s status=%s", payment_id, outcome.value)
+        try:
+            await self._webhook.deliver(record.webhook_url, payment_id, _body(record))
+        except PermanentError:
+            await self._finish(payment_id, token, attempt, WebhookState.REJECTED)
+            raise
+        except RetryableError:
+            state = WebhookState.RETRY if attempt < self._retry_limit else WebhookState.REJECTED
+            await self._finish(payment_id, token, attempt, state)
+            raise
+        await self._finish(payment_id, token, attempt, WebhookState.DELIVERED)
+        logger.info("webhook delivered payment=%s attempt=%s", payment_id, attempt)
+
+    def _prepare_gateway(self, work: LockedPayment) -> float:
+        processing = work.processing
+        if processing.gateway_ready_at is None:
+            outcome, delay = self._gateway.plan(work.payment.id)
+            processing.gateway_outcome = outcome.value
+            processing.gateway_ready_at = work.now + delay
+        return max(0, (processing.gateway_ready_at - work.now).total_seconds())
+
+    async def _complete_gateway(self, payment_id: UUID, token: UUID) -> PaymentRecord:
+        async with self._store.locked(payment_id) as work:
+            work.processing.require_owner(token, work.now)
+            work.payment.complete(PaymentStatus(work.processing.gateway_outcome), work.now)
+            work.processing.lease_until = work.now + self._lease
+            return snapshot(work.payment)
+
+    async def _finish(self, payment_id: UUID, token: UUID, attempt: int, state: WebhookState) -> None:
+        async with self._store.locked(payment_id) as work:
+            work.processing.finish(token, work.now, attempt, state)
 
 
 def _body(record: PaymentRecord) -> dict[str, str]:
     if record.processed_at is None:
-        raise RuntimeError("processed_at is empty")
+        raise PermanentError("payment has no processing timestamp")
     return {
         "payment_id": str(record.id),
         "status": record.status,

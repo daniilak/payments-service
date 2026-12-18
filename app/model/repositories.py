@@ -1,45 +1,49 @@
 import uuid
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.model.outbox import OutboxEvent
 from app.model.payment import DomainError, Payment, PaymentStatus
 
 
 class PaymentRepository:
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = session_factory
 
     async def get_by_id(self, payment_id: uuid.UUID) -> Payment | None:
-        return await self._session.get(Payment, payment_id)
+        async with self._sessions() as session:
+            return await session.get(Payment, payment_id)
 
-    async def get_for_update(self, payment_id: uuid.UUID) -> Payment | None:
-        return await self._session.scalar(select(Payment).where(Payment.id == payment_id).with_for_update())
-
-    async def get_by_idempotency_key(self, idempotency_key: str) -> Payment | None:
-        return await self._session.scalar(select(Payment).where(Payment.idempotency_key == idempotency_key))
-
-    async def insert_new(self, payment: Payment) -> OutboxEvent:
+    async def insert_or_get(self, payment: Payment) -> Payment:
+        """Persist payment and event atomically, or return the winner for this key."""
         if payment.status != PaymentStatus.PENDING:
             raise DomainError("status")
-        self._session.add(payment)
-        await self._session.flush()
-        event = OutboxEvent.for_payment_created(payment.id, payment.created_at)
-        self._session.add(event)
-        return event
-
-
-class OutboxRepository:
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-
-    async def lock_next_unpublished(self) -> OutboxEvent | None:
         statement = (
-            select(OutboxEvent)
-            .where(OutboxEvent.published_at.is_(None))
-            .order_by(OutboxEvent.created_at, OutboxEvent.id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
+            insert(Payment.__table__)
+            .values(
+                id=payment.id,
+                amount=payment.amount,
+                currency=payment.currency,
+                description=payment.description,
+                metadata=payment.payment_metadata,
+                status=payment.status,
+                idempotency_key=payment.idempotency_key,
+                webhook_url=payment.webhook_url,
+                created_at=payment.created_at,
+            )
+            .on_conflict_do_nothing(constraint="uq_payments_idempotency_key")
+            .returning(Payment.id)
         )
-        return await self._session.scalar(statement)
+        async with self._sessions.begin() as session:
+            if await session.scalar(statement) is not None:
+                session.add(OutboxEvent.for_payment_created(payment.id, payment.created_at))
+                return payment
+
+            # At READ COMMITTED a separate SELECT sees the concurrent winner
+            # even if it committed while our INSERT was waiting.
+            query = select(Payment).where(Payment.idempotency_key == payment.idempotency_key)
+            existing = (await session.scalars(query)).one()
+            session.expunge(existing)
+            return existing

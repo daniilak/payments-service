@@ -12,7 +12,8 @@ COPY alembic.ini .
 COPY alembic ./alembic
 COPY app ./app
 
-EXPOSE 8000
+USER 10001:10001
+EXPOSE 8000 8001
 
 ENTRYPOINT ["python", "-m", "app.entrypoint"]
 CMD ["api"]

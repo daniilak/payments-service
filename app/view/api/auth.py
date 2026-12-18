@@ -1,26 +1,41 @@
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
+from fastapi.security import APIKeyHeader
 
-from app.config import settings
+from app.model.payment import IDEMPOTENCY_KEY_MAX_LENGTH, DomainError, validate_key
 
 
-async def require_api_key(x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None) -> None:
-    if x_api_key is None or not secrets.compare_digest(x_api_key.encode(), settings.api_key.encode()):
-        raise HTTPException(status_code=401, detail="Неверный или отсутствующий API-ключ")
+def api_key_dependency(api_key: str) -> Callable[..., Awaitable[None]]:
+    expected = api_key.encode()
+    header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+    async def require_api_key(
+        request: Request,
+        x_api_key: Annotated[str | None, Depends(header)],
+    ) -> None:
+        if (
+            x_api_key is None
+            or len(request.headers.getlist("X-API-Key")) != 1
+            or not secrets.compare_digest(x_api_key.encode(), expected)
+        ):
+            raise HTTPException(status_code=401, detail="Неверный или отсутствующий API-ключ")
+
+    return require_api_key
 
 
 async def require_idempotency_key(
-    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    request: Request,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", max_length=IDEMPOTENCY_KEY_MAX_LENGTH)],
 ) -> str:
-    if (
-        idempotency_key is None
-        or idempotency_key.strip() == ""
-        or len(idempotency_key) > settings.idempotency_key_max_length
-    ):
-        raise HTTPException(status_code=422, detail="Заголовок Idempotency-Key обязателен")
-    return idempotency_key
+    if len(request.headers.getlist("Idempotency-Key")) != 1:
+        raise HTTPException(status_code=422, detail="Требуется один заголовок Idempotency-Key")
+    try:
+        return validate_key(idempotency_key)
+    except DomainError as exc:
+        raise HTTPException(status_code=422, detail="Некорректный Idempotency-Key") from exc
 
 
 IdempotencyKey = Annotated[str, Depends(require_idempotency_key)]

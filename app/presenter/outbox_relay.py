@@ -1,39 +1,77 @@
 import logging
-from typing import Any
+from datetime import timedelta
+from typing import Protocol
+from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-from app.config import settings
-from app.model.repositories import OutboxRepository
-from app.presenter.integrations.broker import RabbitPublisher
+from app.config import Settings
+from app.failures import PermanentError
+from app.payment_events import OutboxClaim, PaymentCreated
 
 logger = logging.getLogger(__name__)
 
 
+class OutboxStore(Protocol):
+    async def claim(self, lease: timedelta) -> OutboxClaim | None: ...
+
+    async def finish(
+        self,
+        claim: OutboxClaim,
+        *,
+        error: str | None = None,
+        retry_in: timedelta | None = None,
+    ) -> bool: ...
+
+    async def prune(self, retention: timedelta, limit: int) -> None: ...
+
+
+class EventPublisher(Protocol):
+    async def publish_created(self, event: PaymentCreated, event_id: UUID) -> None: ...
+
+
 class OutboxRelay:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession], publisher: RabbitPublisher) -> None:
-        self._session_factory = session_factory
+    def __init__(self, store: OutboxStore, publisher: EventPublisher, settings: Settings) -> None:
+        self._store = store
         self._publisher = publisher
+        self._settings = settings
 
     async def publish_pending(self) -> None:
-        for _ in range(settings.outbox_batch_limit):
-            try:
-                published = await self._publish_one()
-            except Exception:
-                logger.exception("outbox publish failed")
-                return
-            if not published:
-                return
+        batch = self._settings.outbox_batch_limit
+        lease = timedelta(seconds=self._settings.outbox_lease_seconds)
+        for _ in range(batch):
+            claim = await self._store.claim(lease)
+            if claim is None:
+                break
+            await self._publish(claim)
+        await self._store.prune(timedelta(seconds=self._settings.outbox_retention_seconds), batch)
 
-    async def _publish_one(self) -> bool:
-        async with self._session_factory() as session:
-            async with session.begin():
-                event = await OutboxRepository(session).lock_next_unpublished()
-                if event is None:
-                    return False
-                payload: dict[str, Any] = dict(event.payload)
-                event_id = event.id
-                await self._publisher.publish_created(payload)
-                event.mark_published()
-            logger.info("outbox %s published", event_id)
-            return True
+    async def _publish(self, claim: OutboxClaim) -> None:
+        error = None
+        retry_in = None
+        try:
+            event = PaymentCreated.model_validate(claim.payload)
+            if event.payment_id != claim.aggregate_id or event.event_type != claim.event_type:
+                raise PermanentError("event does not match outbox row")
+        except (ValueError, PermanentError):
+            error = "InvalidEvent"
+        else:
+            try:
+                await self._publisher.publish_created(event, claim.id)
+            except PermanentError:
+                error = "PermanentError"
+            except Exception as exc:
+                # Isolate any publisher failure to this row. Do not persist broker URLs or payloads.
+                error = type(exc).__name__[:128]
+                if claim.attempts + 1 < self._settings.outbox_max_attempts:
+                    retry_in = timedelta(seconds=2**claim.attempts if claim.attempts < 9 else 300)
+
+        if not await self._store.finish(claim, error=error, retry_in=retry_in):
+            logger.warning("Outbox lease lost event=%s", claim.id)
+        elif error is not None:
+            logger.log(
+                logging.WARNING if retry_in else logging.ERROR,
+                "Outbox publish failed event=%s attempt=%d error=%s retry_in=%s",
+                claim.id,
+                claim.attempts + 1,
+                error,
+                retry_in,
+            )

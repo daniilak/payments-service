@@ -1,4 +1,9 @@
 .venv
+.venv-*
+.coverage*
+.env.*
+.ruff_cache
+.github
 __pycache__
 *.py[cod]
 .git

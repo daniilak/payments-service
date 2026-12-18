@@ -1,111 +1,117 @@
 import asyncio
-import contextlib
 import logging
-from typing import Any
+from typing import Protocol
 from uuid import UUID
 
-from faststream import AckPolicy, FastStream
+from faststream import AckPolicy
 from faststream.rabbit import RabbitBroker, RabbitMessage
 
-from app.config import settings
-from app.model.db import session_factory
-from app.presenter.integrations.broker import (
-    NEW_QUEUE, PAYMENTS_EXCHANGE, RabbitPublisher, declare_topology,
-)
-from app.presenter.integrations.webhook import WebhookClient
-from app.presenter.outbox_relay import OutboxRelay
-from app.presenter.processing import PaymentProcessor
+from app.config import Settings
+from app.failures import BusyError, PermanentError, RetryableError
+from app.payment_events import PaymentCreated
+from app.presenter.integrations.broker import payment_queue
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
-broker = RabbitBroker(settings.rabbitmq_url)
-app = FastStream(broker)
-publisher = RabbitPublisher(broker)
-webhook = WebhookClient()
-processor = PaymentProcessor(session_factory, publisher, webhook)
-relay = OutboxRelay(session_factory, publisher)
-_relay_task: asyncio.Task[None] | None = None
 
 
-def _header(headers: Any, name: str) -> Any:
-    if not headers:
-        return None
-    if name in headers:
-        return headers[name]
-    encoded = name.encode()
-    return headers[encoded] if encoded in headers else None
+class Processor(Protocol):
+    async def handle(self, payment_id: UUID, attempt: int) -> None: ...
 
 
-def read_attempt(message: RabbitMessage) -> int:
-    raw = _header(message.headers, settings.attempt_header)
-    if raw is None:
-        raw = _header(getattr(message.raw_message, "headers", None), settings.attempt_header)
+class RetryPublisher(Protocol):
+    async def schedule_retry(self, event: PaymentCreated, attempt: int, correlation_id: str) -> None: ...
+
+
+def read_attempt(raw: object, limit: int) -> int:
     if isinstance(raw, bytes):
-        raw = raw.decode()
-    try:
-        attempt = int(raw) if raw is not None else 1
-    except (TypeError, ValueError):
-        return 1
-    return attempt if attempt >= 1 else 1
+        raw = raw.decode("ascii")
+    if isinstance(raw, str) and raw.isascii() and raw.isdecimal():
+        raw = int(raw)
+    if type(raw) is not int or not 1 <= raw <= limit:
+        raise ValueError("invalid attempt header")
+    return raw
 
 
-async def _relay_loop() -> None:
-    while True:
+class PaymentConsumer:
+    def __init__(self, processor: Processor, publisher: RetryPublisher, settings: Settings) -> None:
+        self._processor = processor
+        self._publisher = publisher
+        self._settings = settings
+
+    async def consume(self, body: bytes, message: RabbitMessage) -> None:
         try:
-            await relay.publish_pending()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("outbox loop failed")
-        await asyncio.sleep(settings.outbox_interval_seconds)
+            event = PaymentCreated.model_validate_json(body, strict=True)
+            attempt = read_attempt(message.headers.get(self._settings.attempt_header, 1), self._settings.retry_limit)
+        except ValueError:
+            logger.warning("Invalid payment message, sending to DLQ")
+            await message.reject(requeue=False)
+            return
+
+        try:
+            await self._process(event.payment_id, attempt)
+        except PermanentError:
+            logger.warning("Permanent payment error payment=%s attempt=%d", event.payment_id, attempt)
+            await message.reject(requeue=False)
+            return
+        except RetryableError:
+            logger.warning("Transient payment error payment=%s attempt=%d", event.payment_id, attempt)
+        except Exception as exc:
+            # Unknown processor failures get the same finite retry budget.
+            logger.error(
+                "Unexpected payment error payment=%s attempt=%d error=%s",
+                event.payment_id,
+                attempt,
+                type(exc).__name__,
+            )
+        else:
+            await message.ack()
+            return
+        if attempt >= self._settings.retry_limit:
+            await message.reject(requeue=False)
+            return
+        try:
+            await self._publisher.schedule_retry(event, attempt, message.correlation_id)
+        except Exception as publish_error:
+            # The source queue has a DLX. Keep the original body even if the retry route disappeared.
+            logger.error("Retry publish failed payment=%s error=%s", event.payment_id, type(publish_error).__name__)
+            await message.reject(requeue=False)
+        else:
+            await message.ack()
+
+    async def _process(self, payment_id: UUID, attempt: int) -> None:
+        # Redelivery after a crash can precede expiry of the previous worker's lease.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._settings.processing_lease_seconds
+        while True:
+            try:
+                await self._processor.handle(payment_id, attempt)
+                return
+            except BusyError as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise RetryableError("processing lease still busy") from exc
+                await asyncio.sleep(min(remaining, self._settings.nack_delay_seconds))
 
 
-@app.on_startup
-async def on_startup() -> None:
-    await webhook.start()
-    await broker.connect()
-    await declare_topology(broker)
+async def _raw_body(message: RabbitMessage) -> bytes:
+    # JSON parsing must happen inside the manual-ack handler, including for malformed UTF-8.
+    return message.body
 
 
-@app.after_startup
-async def after_startup() -> None:
-    global _relay_task
-    await declare_topology(broker)
-    _relay_task = asyncio.create_task(_relay_loop())
+def register_consumer(
+    broker: RabbitBroker,
+    processor: Processor,
+    publisher: RetryPublisher,
+    settings: Settings,
+) -> None:
+    consumer = PaymentConsumer(processor, publisher, settings)
 
-
-@app.on_shutdown
-async def on_shutdown() -> None:
-    if _relay_task is not None:
-        _relay_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await _relay_task
-    await webhook.stop()
-
-
-@broker.subscriber(NEW_QUEUE, PAYMENTS_EXCHANGE, ack_policy=AckPolicy.MANUAL)
-async def on_payment_new(body: dict[str, Any], message: RabbitMessage) -> None:
-    if not isinstance(body, dict):
-        await message.ack()
-        return
-    try:
-        payment_id = UUID(str(body["payment_id"]))
-    except (KeyError, TypeError, ValueError):
-        logger.error("invalid payment message")
-        await message.ack()
-        return
-    event_type = body.get("event_type") or settings.event_type
-    if not isinstance(event_type, str):
-        event_type = settings.event_type
-    try:
-        await processor.handle(payment_id, read_attempt(message), {"payment_id": str(payment_id), "event_type": event_type})
-    except Exception:
-        logger.exception("payment %s failed", payment_id)
-        await asyncio.sleep(settings.nack_delay_seconds)
-        await message.nack(requeue=True)
-        return
-    await message.ack()
-
-
-if __name__ == "__main__":
-    asyncio.run(app.run())
+    @broker.subscriber(
+        payment_queue(settings),
+        settings.payments_exchange,
+        decoder=_raw_body,
+        ack_policy=AckPolicy.MANUAL,
+        no_reply=True,
+    )
+    async def on_payment_new(body: bytes, message: RabbitMessage) -> None:
+        await consumer.consume(body, message)

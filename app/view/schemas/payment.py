@@ -1,38 +1,22 @@
-from typing import Any
+from decimal import Decimal
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
-from app.config import settings
-from app.model.payment import DomainError, ensure_currency, parse_amount, validate_description, validate_webhook
+from app.model.payment import AMOUNT_MAX, DESCRIPTION_MAX_LENGTH, PaymentCurrency, parse_amount
 
 
 class PaymentCreateRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    amount: Any
-    currency: str
-    description: str = ""
+    amount: Annotated[Decimal, BeforeValidator(parse_amount)] = Field(
+        description=f"Положительная сумма до {AMOUNT_MAX} включительно. Не более двух знаков после точки.",
+        examples=["1000.50"],
+    )
+    currency: PaymentCurrency = Field(strict=False)
+    description: str = Field(default="", max_length=DESCRIPTION_MAX_LENGTH)
     metadata: dict[str, Any] = Field(default_factory=dict)
-    webhook_url: str
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        payload = dict(data)
-        payload["description"] = payload.get("description") or ""
-        payload["metadata"] = payload.get("metadata") or {}
-        try:
-            payload["amount"] = parse_amount(payload.get("amount"))
-            payload["currency"] = ensure_currency(str(payload.get("currency"))).value
-            payload["description"] = validate_description(payload["description"])
-            payload["webhook_url"] = validate_webhook(str(payload.get("webhook_url", "")))
-            if not isinstance(payload["metadata"], dict):
-                raise DomainError("metadata")
-        except DomainError as exc:
-            raise ValueError(str(exc)) from exc
-        return payload
+    webhook_url: str = Field(description="Публичный HTTPS URL для уведомления о результате.")
 
 
 class PaymentAccepted(BaseModel):
@@ -52,3 +36,7 @@ class PaymentDetails(BaseModel):
     webhook_url: str
     created_at: str
     processed_at: str | None
+
+
+class PaymentError(BaseModel):
+    detail: str

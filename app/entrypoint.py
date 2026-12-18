@@ -1,20 +1,42 @@
 import os
-import subprocess
 import sys
-
-from app.config import settings
+from urllib.request import Request, urlopen
 
 
 def main() -> None:
     role = sys.argv[1] if len(sys.argv) > 1 else "api"
+    if role == "migrate":
+        from alembic import command
+        from alembic.config import Config
+
+        command.upgrade(Config("alembic.ini"), "head")
+        return
+    if role in ("check-api", "check-consumer"):
+        port = os.getenv("API_PORT", "8000") if role == "check-api" else os.getenv("WORKER_PORT", "8001")
+        request = Request(f"http://127.0.0.1:{int(port)}/ready", headers={"X-API-Key": os.environ["API_KEY"]})
+        with urlopen(request, timeout=4) as response:
+            if response.status != 200:
+                raise SystemExit(1)
+        return
+    if role not in ("api", "consumer"):
+        raise SystemExit(f"unknown role: {role}")
+
+    import uvicorn
+
+    from app.config import Settings
+
+    settings = Settings()
     if role == "api":
-        subprocess.check_call([sys.executable, "-m", "alembic", "upgrade", "head"])
-        os.execvp(sys.executable, [
-            sys.executable, "-m", "uvicorn", "app.main:app", "--host", settings.api_host, "--port", str(settings.api_port),
-        ])
-    if role == "consumer":
-        os.execvp(sys.executable, [sys.executable, "-m", "app.view.broker.consumer"])
-    raise SystemExit(f"unknown role: {role}")
+        from app.main import create_app
+
+        app = create_app(settings)
+        port = settings.api_port
+    else:
+        from app.worker import create_worker
+
+        app = create_worker(settings)
+        port = settings.worker_port
+    uvicorn.run(app, host=settings.api_host, port=port)
 
 
 if __name__ == "__main__":

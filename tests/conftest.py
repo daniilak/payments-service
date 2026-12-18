@@ -1,33 +1,18 @@
-import os
-import secrets
+from secrets import token_hex
 
-os.environ["API_KEY"] = secrets.token_hex(16)
-os.environ["DATABASE_URL"] = "postgresql+asyncpg://db.invalid/payments"
-os.environ["RABBITMQ_URL"] = "amqp://rabbit.invalid/"
-os.environ["API_HOST"] = "127.0.0.1"
-os.environ["API_PORT"] = "8000"
-os.environ["API_PREFIX"] = "/api/v1"
-os.environ["CURRENCIES"] = "RUB,USD,EUR"
-os.environ["GATEWAY_SUCCESS_PROBABILITY"] = "0.9"
-os.environ["GATEWAY_DELAY_MIN_SECONDS"] = "0"
-os.environ["GATEWAY_DELAY_MAX_SECONDS"] = "0"
-os.environ["WEBHOOK_TIMEOUT_SECONDS"] = "5"
-os.environ["OUTBOX_INTERVAL_SECONDS"] = "3600"
-os.environ["OUTBOX_BATCH_LIMIT"] = "50"
-os.environ["RETRY_LIMIT"] = "3"
-os.environ["RETRY_TTL_MS"] = "1000,2000"
-os.environ["NACK_DELAY_SECONDS"] = "0"
-os.environ["IDEMPOTENCY_KEY_MAX_LENGTH"] = "255"
-os.environ["DESCRIPTION_MAX_LENGTH"] = "1000"
-os.environ["AMOUNT_PRECISION"] = "18"
-os.environ["AMOUNT_SCALE"] = "2"
-os.environ["AMOUNT_MAX"] = "9999999999999999.99"
-os.environ["PAYMENTS_EXCHANGE"] = "payments"
-os.environ["PAYMENTS_DLX"] = "payments.dlx"
-os.environ["PAYMENTS_NEW_QUEUE"] = "payments.new"
-os.environ["PAYMENTS_NEW_ROUTING_KEY"] = "payments.new"
-os.environ["PAYMENTS_DLQ"] = "payments.dlq"
-os.environ["PAYMENTS_DLQ_ROUTING_KEY"] = "payments.dlq"
-os.environ["RETRY_QUEUE_PREFIX"] = "payments.retry"
-os.environ["ATTEMPT_HEADER"] = "x-attempt"
-os.environ["EVENT_TYPE"] = "payment.created"
+import pytest
+
+from app.config import Settings
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        api_key=token_hex(24),
+        webhook_secret=token_hex(32),
+        database_url="postgresql+asyncpg://db.invalid/payments",
+        rabbitmq_url="amqp://rabbit.invalid/",
+        gateway_delay_min_seconds=0,
+        gateway_delay_max_seconds=0,
+    )
