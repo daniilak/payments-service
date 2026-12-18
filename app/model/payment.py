@@ -45,7 +45,8 @@ def _pg_enum(enum_cls: type[enum.Enum], name: str) -> Enum:
 def normalize_amount(amount: Decimal) -> Decimal:
     if not isinstance(amount, Decimal) or not amount.is_finite() or not 0 < amount <= AMOUNT_MAX:
         raise DomainError("amount")
-    if amount.as_tuple().exponent < -2:
+    exponent = amount.as_tuple().exponent
+    if not isinstance(exponent, int) or exponent < -2:
         raise DomainError("amount")
     return amount.quantize(Decimal("0.01"))
 
@@ -98,7 +99,7 @@ def _metadata_value(value: Any, depth: int = 0) -> Any:
     raise DomainError("metadata")
 
 
-def _same_metadata(left: Any, right: Any) -> bool:
+def _same_metadata(left: object, right: object) -> bool:
     # JSON objects ignore field order. JSON numbers 1 and 1.0 are equal,
     # but Python's plain dict equality would also equate true and 1.
     if isinstance(left, dict):

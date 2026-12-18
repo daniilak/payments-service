@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -38,7 +39,7 @@ def create_app(settings: Settings, *, engine: AsyncEngine | None = None) -> Fast
     protected = [Depends(api_key_dependency(settings.api_key))]
 
     @app.get("/openapi.json", include_in_schema=False, dependencies=protected)
-    async def schema() -> dict:
+    async def schema() -> dict[str, Any]:
         return app.openapi()
 
     @app.get("/docs", include_in_schema=False, dependencies=protected)

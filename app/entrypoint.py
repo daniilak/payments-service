@@ -12,8 +12,8 @@ def main() -> None:
         command.upgrade(Config("alembic.ini"), "head")
         return
     if role in ("check-api", "check-consumer"):
-        port = os.getenv("API_PORT", "8000") if role == "check-api" else os.getenv("WORKER_PORT", "8001")
-        request = Request(f"http://127.0.0.1:{int(port)}/ready", headers={"X-API-Key": os.environ["API_KEY"]})
+        port = int(os.getenv("API_PORT", "8000") if role == "check-api" else os.getenv("WORKER_PORT", "8001"))
+        request = Request(f"http://127.0.0.1:{port}/ready", headers={"X-API-Key": os.environ["API_KEY"]})
         with urlopen(request, timeout=4) as response:
             if response.status != 200:
                 raise SystemExit(1)

@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import DateTime, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,7 +33,8 @@ class SqlProcessingStore:
                     )
                     session.add(processing)
                 # Use the database clock *after* acquiring the lock on every worker.
-                now = await session.scalar(select(func.clock_timestamp()))
+                clock = select(func.clock_timestamp(type_=DateTime(timezone=True)))
+                now = (await session.execute(clock)).scalar_one()
                 yield LockedPayment(payment, processing, now)
         except (SQLAlchemyError, OSError) as exc:
             raise RetryableError("processing database unavailable") from exc

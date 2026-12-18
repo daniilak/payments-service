@@ -21,13 +21,13 @@ class PaymentRepository:
         if payment.status != PaymentStatus.PENDING:
             raise DomainError("status")
         statement = (
-            insert(Payment.__table__)
+            insert(Payment)
             .values(
                 id=payment.id,
                 amount=payment.amount,
                 currency=payment.currency,
                 description=payment.description,
-                metadata=payment.payment_metadata,
+                payment_metadata=payment.payment_metadata,
                 status=payment.status,
                 idempotency_key=payment.idempotency_key,
                 webhook_url=payment.webhook_url,

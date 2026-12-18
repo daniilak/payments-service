@@ -85,7 +85,10 @@ class PaymentProcessor:
     async def _complete_gateway(self, payment_id: UUID, token: UUID) -> PaymentRecord:
         async with self._store.locked(payment_id) as work:
             work.processing.require_owner(token, work.now)
-            work.payment.complete(PaymentStatus(work.processing.gateway_outcome), work.now)
+            outcome = work.processing.gateway_outcome
+            if outcome is None:
+                raise PermanentError("missing persisted gateway outcome")
+            work.payment.complete(PaymentStatus(outcome), work.now)
             work.processing.lease_until = work.now + self._lease
             return snapshot(work.payment)
 

@@ -81,7 +81,10 @@ def create_worker(settings: Settings, *, engine: AsyncEngine | None = None) -> F
         async with connection.channel() as channel:
             for name in queues:
                 queue = await channel.declare_queue(name, passive=True, robust=False)
-                messages.labels(name).set(queue.declaration_result.message_count)
+                count = queue.declaration_result.message_count
+                if count is None:
+                    raise RuntimeError("broker omitted queue depth")
+                messages.labels(name).set(count)
 
     app = FastAPI(lifespan=lifespan, openapi_url=None)
     registry = install_monitoring(app, settings.api_key, engine, check=ready, collect=collect)
